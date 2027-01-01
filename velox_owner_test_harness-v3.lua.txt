@@ -1,0 +1,1115 @@
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local function detectEnvironment()
+	local env = getfenv and getfenv(0) or _G
+	return {
+		isStudio = RunService:IsStudio(),
+		hasDrawing = type(env.Drawing) == "table",
+		touchEnabled = UserInputService.TouchEnabled,
+	}
+end
+
+local ENV_CAPS = detectEnvironment()
+
+local THEME = {
+	bg = Color3.fromRGB(16, 19, 24),
+	panel = Color3.fromRGB(22, 27, 34),
+	card = Color3.fromRGB(28, 34, 43),
+	stroke = Color3.fromRGB(48, 60, 74),
+	green = Color3.fromRGB(0, 255, 136),
+	crimson = Color3.fromRGB(255, 42, 85),
+	cyan = Color3.fromRGB(0, 212, 255),
+	text = Color3.fromRGB(232, 238, 245),
+	muted = Color3.fromRGB(138, 152, 170),
+}
+
+local State = {
+	open = true,
+	minimized = false,
+	activeTab = "HOME",
+
+	debugColorMode = "NEON_GREEN",
+	showBoundingBox = false,
+	showDistance = false,
+	showCenterReticle = true,
+	showShopIndicators = false,
+	visibilityCheck = true,
+
+	assistEnabled = false,
+	holdToTrack = false,
+	ignoreTeammates = true,
+	targetBone = "Head",
+	targetMode = "CENTER",
+	showFovRing = true,
+	fovRadius = 110,
+	smoothing = 16.0,
+	leadCompensation = 0.08,
+	headOffsetY = 0.0,
+	deadzonePx = 2.0,
+	stickiness = 0.35,
+
+	uiScale = 1.0,
+	walkSpeed = 16,
+	jumpPower = 50,
+}
+
+local DEBUG_COLORS: { [string]: Color3 } = {
+	NEON_GREEN = THEME.green,
+	CRIMSON = THEME.crimson,
+	CYAN = THEME.cyan,
+}
+
+local function getDebugColor(): Color3
+	return DEBUG_COLORS[State.debugColorMode] or THEME.green
+end
+
+local Connections: { RBXScriptConnection } = {}
+local OwnedInstances: { Instance } = {}
+local destroyed = false
+
+local function trackConn(conn: RBXScriptConnection): RBXScriptConnection
+	table.insert(Connections, conn)
+	return conn
+end
+
+local function trackInst<T>(inst: T): T
+	table.insert(OwnedInstances, inst :: any)
+	return inst
+end
+
+local function addCorner(parent: GuiObject, radius: number)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = parent
+end
+
+local function addStroke(parent: GuiObject, color: Color3, thickness: number, transparency: number?): UIStroke
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness
+	s.Transparency = transparency or 0.25
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = parent
+	return s
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "VeloxOwnerTestGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = PlayerGui
+trackInst(ScreenGui)
+
+local UIScale = Instance.new("UIScale")
+UIScale.Scale = State.uiScale
+UIScale.Parent = ScreenGui
+
+local ToastHolder = Instance.new("Frame")
+ToastHolder.Name = "ToastHolder"
+ToastHolder.AnchorPoint = Vector2.new(0.5, 0)
+ToastHolder.Position = UDim2.new(0.5, 0, 0, 14)
+ToastHolder.Size = UDim2.new(0.9, 0, 0, 48)
+ToastHolder.BackgroundTransparency = 1
+ToastHolder.Parent = ScreenGui
+
+local function notify(msg: string, isAlert: boolean?)
+	if destroyed or not ToastHolder.Parent then
+		return
+	end
+	local toast = Instance.new("TextLabel")
+	toast.Size = UDim2.new(1, 0, 0, 44)
+	toast.BackgroundColor3 = THEME.panel
+	toast.TextColor3 = isAlert and THEME.crimson or THEME.green
+	toast.Font = Enum.Font.GothamBold
+	toast.TextSize = 14
+	toast.TextWrapped = true
+	toast.Text = "  " .. msg
+	toast.TextXAlignment = Enum.TextXAlignment.Left
+	toast.BackgroundTransparency = 1
+	toast.TextTransparency = 1
+	toast.Parent = ToastHolder
+	addCorner(toast, 8)
+	addStroke(toast, isAlert and THEME.crimson or THEME.green, 1.5, 0.2)
+
+	TweenService:Create(toast, TweenInfo.new(0.22), { BackgroundTransparency = 0.08, TextTransparency = 0 }):Play()
+	task.delay(2.4, function()
+		if toast.Parent then
+			local out = TweenService:Create(toast, TweenInfo.new(0.25), { BackgroundTransparency = 1, TextTransparency = 1 })
+			out:Play()
+			out.Completed:Connect(function()
+				if toast.Parent then
+					toast:Destroy()
+				end
+			end)
+		end
+	end)
+end
+
+local ReticleFrame = Instance.new("Frame")
+ReticleFrame.Name = "CenterReticle"
+ReticleFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+ReticleFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+ReticleFrame.Size = UDim2.fromOffset(26, 26)
+ReticleFrame.BackgroundTransparency = 1
+ReticleFrame.Visible = State.showCenterReticle
+ReticleFrame.Parent = ScreenGui
+addCorner(ReticleFrame, 999)
+local reticleStroke = addStroke(ReticleFrame, THEME.green, 2, 0.15)
+
+local FovRing = Instance.new("Frame")
+FovRing.Name = "FovRing"
+FovRing.AnchorPoint = Vector2.new(0.5, 0.5)
+FovRing.Position = UDim2.new(0.5, 0, 0.5, 0)
+FovRing.Size = UDim2.fromOffset(State.fovRadius * 2, State.fovRadius * 2)
+FovRing.BackgroundTransparency = 1
+FovRing.Visible = State.showFovRing
+FovRing.Parent = ScreenGui
+addCorner(FovRing, 999)
+local fovStroke = addStroke(FovRing, THEME.crimson, 1.5, 0.45)
+
+local RestorePill = Instance.new("TextButton")
+RestorePill.Name = "RestorePill"
+RestorePill.AnchorPoint = Vector2.new(0, 0.5)
+RestorePill.Position = UDim2.new(0, 12, 0.5, 0)
+RestorePill.Size = UDim2.fromOffset(136, 48)
+RestorePill.BackgroundColor3 = THEME.panel
+RestorePill.TextColor3 = THEME.green
+RestorePill.Font = Enum.Font.GothamBold
+RestorePill.TextSize = 14
+RestorePill.Text = "VELOX // OPEN"
+RestorePill.Visible = false
+RestorePill.Parent = ScreenGui
+addCorner(RestorePill, 10)
+addStroke(RestorePill, THEME.green, 1.5, 0.15)
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainWindow"
+MainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+MainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+MainFrame.Size = UDim2.new(0.92, 0, 0.82, 0)
+MainFrame.BackgroundColor3 = THEME.bg
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 12)
+local mainStroke = addStroke(MainFrame, THEME.green, 1.6, 0.25)
+
+local SizeConstraint = Instance.new("UISizeConstraint")
+SizeConstraint.MinSize = Vector2.new(320, 260)
+SizeConstraint.MaxSize = Vector2.new(780, 560)
+SizeConstraint.Parent = MainFrame
+
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 52)
+TopBar.BackgroundColor3 = THEME.panel
+TopBar.Parent = MainFrame
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Position = UDim2.new(0, 14, 0, 0)
+TitleLabel.Size = UDim2.new(0.65, 0, 1, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "VELOX // OWNER TEST HARNESS"
+TitleLabel.TextColor3 = THEME.text
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 15
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TopBar
+
+local function makeTopBtn(text: string, xOffset: number, accent: Color3): TextButton
+	local b = Instance.new("TextButton")
+	b.AnchorPoint = Vector2.new(1, 0.5)
+	b.Position = UDim2.new(1, xOffset, 0.5, 0)
+	b.Size = UDim2.fromOffset(44, 40)
+	b.BackgroundColor3 = THEME.card
+	b.TextColor3 = accent
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 16
+	b.Text = text
+	b.Parent = TopBar
+	addCorner(b, 8)
+	addStroke(b, accent, 1, 0.4)
+	return b
+end
+
+local MinBtn = makeTopBtn("—", -62, THEME.green)
+local CloseBtn = makeTopBtn("×", -12, THEME.crimson)
+
+do
+	local dragging = false
+	local dragStart = Vector2.zero
+	local startPos = UDim2.new()
+
+	trackConn(TopBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = MainFrame.Position
+		end
+	end))
+
+	trackConn(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if not dragging then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			MainFrame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+
+	trackConn(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end))
+end
+
+local Body = Instance.new("Frame")
+Body.Position = UDim2.new(0, 0, 0, 52)
+Body.Size = UDim2.new(1, 0, 1, -52)
+Body.BackgroundTransparency = 1
+Body.Parent = MainFrame
+
+local TabRail = Instance.new("ScrollingFrame")
+TabRail.Name = "TabRail"
+TabRail.Size = UDim2.new(0, 132, 1, 0)
+TabRail.BackgroundColor3 = THEME.panel
+TabRail.BorderSizePixel = 0
+TabRail.ScrollBarThickness = 4
+TabRail.CanvasSize = UDim2.new(0, 0, 0, 0)
+TabRail.AutomaticCanvasSize = Enum.AutomaticSize.Y
+TabRail.Parent = Body
+
+local railList = Instance.new("UIListLayout")
+railList.Padding = UDim.new(0, 6)
+railList.Parent = TabRail
+
+local railPad = Instance.new("UIPadding")
+railPad.PaddingTop = UDim.new(0, 8)
+railPad.PaddingLeft = UDim.new(0, 8)
+railPad.PaddingRight = UDim.new(0, 8)
+railPad.Parent = TabRail
+
+local ContentArea = Instance.new("ScrollingFrame")
+ContentArea.Name = "ContentArea"
+ContentArea.Position = UDim2.new(0, 132, 0, 0)
+ContentArea.Size = UDim2.new(1, -132, 1, 0)
+ContentArea.BackgroundTransparency = 1
+ContentArea.BorderSizePixel = 0
+ContentArea.ScrollBarThickness = 5
+ContentArea.CanvasSize = UDim2.new(0, 0, 0, 0)
+ContentArea.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ContentArea.Parent = Body
+
+local contentPad = Instance.new("UIPadding")
+contentPad.PaddingTop = UDim.new(0, 10)
+contentPad.PaddingLeft = UDim.new(0, 12)
+contentPad.PaddingRight = UDim.new(0, 12)
+contentPad.PaddingBottom = UDim.new(0, 16)
+contentPad.Parent = ContentArea
+
+local TABS = { "HOME", "AIM TEST", "VISUALS", "PLAYER", "SETTINGS" }
+local TabFrames: { [string]: Frame } = {}
+local TabButtons: { [string]: TextButton } = {}
+
+local function makeSection(parent: GuiObject, title: string): Frame
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, 0, 0, 0)
+	f.AutomaticSize = Enum.AutomaticSize.Y
+	f.BackgroundColor3 = THEME.card
+	f.Parent = parent
+	addCorner(f, 8)
+	addStroke(f, THEME.stroke, 1, 0.35)
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = f
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 8)
+	list.Parent = f
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 0, 22)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = title
+	lbl.TextColor3 = THEME.green
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = f
+
+	return f
+end
+
+local function makeToggle(parent: GuiObject, label: string, initial: boolean, onChanged: (boolean) -> ())
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 46)
+	row.BackgroundColor3 = THEME.panel
+	row.Text = ""
+	row.AutoButtonColor = false
+	row.Parent = parent
+	addCorner(row, 8)
+
+	local txt = Instance.new("TextLabel")
+	txt.Position = UDim2.new(0, 12, 0, 0)
+	txt.Size = UDim2.new(1, -76, 1, 0)
+	txt.BackgroundTransparency = 1
+	txt.Text = label
+	txt.TextColor3 = THEME.text
+	txt.Font = Enum.Font.GothamMedium
+	txt.TextSize = 13
+	txt.TextXAlignment = Enum.TextXAlignment.Left
+	txt.Parent = row
+
+	local pill = Instance.new("Frame")
+	pill.AnchorPoint = Vector2.new(1, 0.5)
+	pill.Position = UDim2.new(1, -10, 0.5, 0)
+	pill.Size = UDim2.fromOffset(54, 30)
+	pill.BackgroundColor3 = initial and THEME.green or THEME.stroke
+	pill.Parent = row
+	addCorner(pill, 999)
+
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Position = initial and UDim2.new(0, 26, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+	knob.Size = UDim2.fromOffset(26, 26)
+	knob.BackgroundColor3 = THEME.bg
+	knob.Parent = pill
+	addCorner(knob, 999)
+
+	local active = initial
+	trackConn(row.MouseButton1Click:Connect(function()
+		active = not active
+		TweenService:Create(pill, TweenInfo.new(0.16), { BackgroundColor3 = active and THEME.green or THEME.stroke }):Play()
+		TweenService:Create(knob, TweenInfo.new(0.16), {
+			Position = active and UDim2.new(0, 26, 0.5, 0) or UDim2.new(0, 2, 0.5, 0),
+		}):Play()
+		onChanged(active)
+	end))
+end
+
+local function makeSlider(parent: GuiObject, label: string, minV: number, maxV: number, initial: number, onChanged: (number) -> ())
+	local wrap = Instance.new("Frame")
+	wrap.Size = UDim2.new(1, 0, 0, 58)
+	wrap.BackgroundColor3 = THEME.panel
+	wrap.Parent = parent
+	addCorner(wrap, 8)
+
+	local top = Instance.new("TextLabel")
+	top.Position = UDim2.new(0, 12, 0, 6)
+	top.Size = UDim2.new(1, -24, 0, 20)
+	top.BackgroundTransparency = 1
+	top.Text = string.format("%s: %.2f", label, initial)
+	top.TextColor3 = THEME.text
+	top.Font = Enum.Font.GothamMedium
+	top.TextSize = 12
+	top.TextXAlignment = Enum.TextXAlignment.Left
+	top.Parent = wrap
+
+	local bar = Instance.new("TextButton")
+	bar.Position = UDim2.new(0, 12, 0, 32)
+	bar.Size = UDim2.new(1, -24, 0, 18)
+	bar.BackgroundColor3 = THEME.stroke
+	bar.Text = ""
+	bar.AutoButtonColor = false
+	bar.Parent = wrap
+	addCorner(bar, 6)
+
+	local ratio = math.clamp((initial - minV) / (maxV - minV), 0, 1)
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(ratio, 0, 1, 0)
+	fill.BackgroundColor3 = THEME.green
+	fill.Parent = bar
+	addCorner(fill, 6)
+
+	local sliding = false
+	local function applyInputX(x: number)
+		local r = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		local val = minV + (maxV - minV) * r
+		fill.Size = UDim2.new(r, 0, 1, 0)
+		top.Text = string.format("%s: %.2f", label, val)
+		onChanged(val)
+	end
+
+	trackConn(bar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			sliding = true
+			applyInputX(input.Position.X)
+		end
+	end))
+	trackConn(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if sliding and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+			applyInputX(input.Position.X)
+		end
+	end))
+	trackConn(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			sliding = false
+		end
+	end))
+end
+
+local function makeDropdown(parent: GuiObject, label: string, options: { string }, initial: string, onSelect: (string) -> ())
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(1, 0, 0, 46)
+	holder.AutomaticSize = Enum.AutomaticSize.Y
+	holder.BackgroundColor3 = THEME.panel
+	holder.Parent = parent
+	addCorner(holder, 8)
+
+	local header = Instance.new("TextButton")
+	header.Size = UDim2.new(1, 0, 0, 46)
+	header.BackgroundTransparency = 1
+	header.Text = label .. ": " .. initial .. "  ▾"
+	header.TextColor3 = THEME.text
+	header.Font = Enum.Font.GothamBold
+	header.TextSize = 13
+	header.Parent = holder
+
+	local list = Instance.new("Frame")
+	list.Position = UDim2.new(0, 8, 0, 46)
+	list.Size = UDim2.new(1, -16, 0, 0)
+	list.AutomaticSize = Enum.AutomaticSize.Y
+	list.BackgroundTransparency = 1
+	list.Visible = false
+	list.Parent = holder
+
+	local lay = Instance.new("UIListLayout")
+	lay.Padding = UDim.new(0, 4)
+	lay.Parent = list
+
+	for _, opt in ipairs(options) do
+		local item = Instance.new("TextButton")
+		item.Size = UDim2.new(1, 0, 0, 40)
+		item.BackgroundColor3 = THEME.card
+		item.Text = opt
+		item.TextColor3 = THEME.green
+		item.Font = Enum.Font.GothamMedium
+		item.TextSize = 12
+		item.Parent = list
+		addCorner(item, 6)
+		trackConn(item.MouseButton1Click:Connect(function()
+			header.Text = label .. ": " .. opt .. "  ▾"
+			list.Visible = false
+			onSelect(opt)
+		end))
+	end
+
+	trackConn(header.MouseButton1Click:Connect(function()
+		list.Visible = not list.Visible
+	end))
+end
+
+local function selectTab(name: string)
+	State.activeTab = name
+	for tabName, frame in pairs(TabFrames) do
+		frame.Visible = (tabName == name)
+	end
+	for tabName, btn in pairs(TabButtons) do
+		local active = (tabName == name)
+		btn.BackgroundColor3 = active and THEME.card or THEME.panel
+		btn.TextColor3 = active and THEME.green or THEME.muted
+	end
+end
+
+for _, tabName in ipairs(TABS) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 44)
+	btn.BackgroundColor3 = THEME.panel
+	btn.Text = tabName
+	btn.TextColor3 = THEME.muted
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.Parent = TabRail
+	addCorner(btn, 8)
+	TabButtons[tabName] = btn
+
+	local page = Instance.new("Frame")
+	page.Name = tabName .. "_Page"
+	page.Size = UDim2.new(1, 0, 0, 0)
+	page.AutomaticSize = Enum.AutomaticSize.Y
+	page.BackgroundTransparency = 1
+	page.Visible = false
+	page.Parent = ContentArea
+
+	local lay = Instance.new("UIListLayout")
+	lay.Padding = UDim.new(0, 10)
+	lay.Parent = page
+	TabFrames[tabName] = page
+
+	trackConn(btn.MouseButton1Click:Connect(function()
+		selectTab(tabName)
+	end))
+end
+
+do
+	local sec = makeSection(TabFrames["HOME"], "TELEMETRY")
+	local statsLbl = Instance.new("TextLabel")
+	statsLbl.Size = UDim2.new(1, 0, 0, 92)
+	statsLbl.BackgroundTransparency = 1
+	statsLbl.TextColor3 = THEME.text
+	statsLbl.Font = Enum.Font.Code
+	statsLbl.TextSize = 12
+	statsLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statsLbl.TextYAlignment = Enum.TextYAlignment.Top
+	statsLbl.TextWrapped = true
+	statsLbl.Parent = sec
+
+	trackConn(RunService.Heartbeat:Connect(function(dt: number)
+		if destroyed or not TabFrames["HOME"].Visible then
+			return
+		end
+		local fps = dt > 0 and math.floor(1 / dt + 0.5) or 0
+		local mem = math.floor(Stats:GetTotalMemoryUsageMb() + 0.5)
+		local pCount = #Players:GetPlayers()
+		statsLbl.Text = string.format(
+			"FPS: %d  |  MEM: %d MB  |  PLAYERS: %d\nTRACK: %s  |  HOLD: %s  |  VIS: %s\nSTUDIO: %s  |  DRAWING_API: %s",
+			fps,
+			mem,
+			pCount,
+			State.assistEnabled and "ON" or "OFF",
+			State.holdToTrack and "ON" or "OFF",
+			State.visibilityCheck and "ON" or "OFF",
+			tostring(ENV_CAPS.isStudio),
+			tostring(ENV_CAPS.hasDrawing)
+		)
+	end))
+end
+
+do
+	local sec = makeSection(TabFrames["AIM TEST"], "SILENT REAL-PLAYER TRACKING")
+	makeToggle(sec, "Silent Tracking", State.assistEnabled, function(v)
+		State.assistEnabled = v
+		notify("Tracking: " .. (v and "ON" or "OFF"))
+	end)
+	makeToggle(sec, "Hold Input To Track (RMB/Touch)", State.holdToTrack, function(v)
+		State.holdToTrack = v
+		notify("Hold-to-track: " .. (v and "ON" or "OFF"))
+	end)
+	makeToggle(sec, "Ignore Same Team", State.ignoreTeammates, function(v)
+		State.ignoreTeammates = v
+	end)
+	makeToggle(sec, "Line-of-Sight Raycast", State.visibilityCheck, function(v)
+		State.visibilityCheck = v
+	end)
+	makeToggle(sec, "FOV Ring Overlay", State.showFovRing, function(v)
+		State.showFovRing = v
+		FovRing.Visible = v
+	end)
+	makeSlider(sec, "FOV Radius (px)", 40, 280, State.fovRadius, function(v)
+		State.fovRadius = v
+		FovRing.Size = UDim2.fromOffset(v * 2, v * 2)
+	end)
+	makeSlider(sec, "Response Rate (1/s)", 4.0, 36.0, State.smoothing, function(v)
+		State.smoothing = v
+	end)
+	makeSlider(sec, "Target Stickiness", 0.0, 0.85, State.stickiness, function(v)
+		State.stickiness = v
+	end)
+	makeSlider(sec, "Velocity Lead (s)", 0.0, 0.35, State.leadCompensation, function(v)
+		State.leadCompensation = v
+	end)
+	makeSlider(sec, "Head Y Offset (studs)", -1.0, 1.0, State.headOffsetY, function(v)
+		State.headOffsetY = v
+	end)
+	makeSlider(sec, "Deadzone (px)", 0.0, 8.0, State.deadzonePx, function(v)
+		State.deadzonePx = v
+	end)
+	makeDropdown(sec, "Target Bone", { "Head", "UpperTorso" }, State.targetBone, function(opt)
+		State.targetBone = opt
+	end)
+	makeDropdown(sec, "Priority", { "CENTER", "NEAREST" }, State.targetMode, function(opt)
+		State.targetMode = opt
+	end)
+end
+
+do
+	local sec = makeSection(TabFrames["VISUALS"], "OVERLAYS")
+	makeToggle(sec, "Bounding Boxes", State.showBoundingBox, function(v)
+		State.showBoundingBox = v
+	end)
+	makeToggle(sec, "Name & Distance Tags", State.showDistance, function(v)
+		State.showDistance = v
+	end)
+	makeToggle(sec, "Center Reticle", State.showCenterReticle, function(v)
+		State.showCenterReticle = v
+		ReticleFrame.Visible = v
+	end)
+	makeToggle(sec, "Highlight ShopIndicators", State.showShopIndicators, function(v)
+		State.showShopIndicators = v
+	end)
+	makeDropdown(sec, "Accent Color", { "NEON_GREEN", "CRIMSON", "CYAN" }, State.debugColorMode, function(opt)
+		State.debugColorMode = opt
+		local c = getDebugColor()
+		mainStroke.Color = c
+		reticleStroke.Color = c
+	end)
+end
+
+local function applyCharacterStats(char: Model?)
+	if not char then
+		return
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = State.walkSpeed
+		hum.UseJumpPower = true
+		hum.JumpPower = State.jumpPower
+	end
+end
+
+do
+	local sec = makeSection(TabFrames["PLAYER"], "LOCAL MOVEMENT")
+	makeSlider(sec, "WalkSpeed", 8, 60, State.walkSpeed, function(v)
+		State.walkSpeed = v
+		applyCharacterStats(LocalPlayer.Character)
+	end)
+	makeSlider(sec, "JumpPower", 25, 120, State.jumpPower, function(v)
+		State.jumpPower = v
+		applyCharacterStats(LocalPlayer.Character)
+	end)
+	trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
+		task.defer(applyCharacterStats, char)
+	end))
+end
+
+do
+	local sec = makeSection(TabFrames["SETTINGS"], "INTERFACE")
+	makeSlider(sec, "UI Scale", 0.75, 1.35, State.uiScale, function(v)
+		State.uiScale = v
+		UIScale.Scale = v
+	end)
+end
+
+-- ============================================================================
+-- INPUT STATE
+-- ============================================================================
+local activeHoldInputs: { [InputObject]: boolean } = {}
+local holdInputActive = false
+
+local function isHoldInputType(inputType: Enum.UserInputType): boolean
+	return inputType == Enum.UserInputType.MouseButton2 or inputType == Enum.UserInputType.Touch
+end
+
+local function isPointerOverGui(pos: Vector2): boolean
+	if not MainFrame.Visible then
+		return false
+	end
+	local topLeft = MainFrame.AbsolutePosition
+	local size = MainFrame.AbsoluteSize
+	return pos.X >= topLeft.X and pos.X <= topLeft.X + size.X and pos.Y >= topLeft.Y and pos.Y <= topLeft.Y + size.Y
+end
+
+local function recomputeHoldState()
+	local anyActive = false
+	for input, _ in pairs(activeHoldInputs) do
+		if input.UserInputState == Enum.UserInputState.End then
+			activeHoldInputs[input] = nil
+		else
+			anyActive = true
+		end
+	end
+	holdInputActive = anyActive
+end
+
+trackConn(UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+	if destroyed or not isHoldInputType(input.UserInputType) then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.Touch and (gameProcessed or isPointerOverGui(Vector2.new(input.Position.X, input.Position.Y))) then
+		return
+	end
+	activeHoldInputs[input] = true
+	recomputeHoldState()
+end))
+
+trackConn(UserInputService.InputEnded:Connect(function(input: InputObject)
+	if activeHoldInputs[input] ~= nil then
+		activeHoldInputs[input] = nil
+		recomputeHoldState()
+		return
+	end
+	for activeInput, _ in pairs(activeHoldInputs) do
+		if activeInput.UserInputType == input.UserInputType then
+			activeHoldInputs[activeInput] = nil
+			break
+		end
+	end
+	recomputeHoldState()
+end))
+
+trackConn(UserInputService.WindowFocusReleased:Connect(function()
+	table.clear(activeHoldInputs)
+	holdInputActive = false
+end))
+
+-- ============================================================================
+-- REAL-PLAYER TRACKING & ANTI-JITTER SOLVER
+-- ============================================================================
+local PlayerBoxes: { [BasePart]: BoxHandleAdornment } = {}
+local PlayerTags: { [BasePart]: BillboardGui } = {}
+local ShopAdornments: { [BasePart]: BoxHandleAdornment } = {}
+local VelocityCache: { [Player]: { pos: Vector3, vel: Vector3, time: number } } = {}
+
+local function resolveHeadAnchor(char: Model, boneName: string): BasePart?
+	if boneName == "Head" then
+		local head = char:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			return head
+		end
+		for _, child in ipairs(char:GetChildren()) do
+			if child:IsA("Accoutrement") then
+				local handle = child:FindFirstChild("Handle")
+				if handle and handle:IsA("BasePart") then
+					return handle
+				end
+			end
+		end
+	end
+	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart")
+	return torso and torso:IsA("BasePart") and torso or nil
+end
+
+local function isValidPlayerTarget(player: Player): (Model?, BasePart?, BasePart?)
+	if player == LocalPlayer then
+		return nil, nil, nil
+	end
+	if State.ignoreTeammates and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+		return nil, nil, nil
+	end
+	local char = player.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hum or hum.Health <= 0 or not root then
+		return nil, nil, nil
+	end
+	local bone = resolveHeadAnchor(char, State.targetBone)
+	return char, root, bone
+end
+
+local function sampleVelocity(player: Player, anchor: BasePart, now: number): Vector3
+	local prev = VelocityCache[player]
+	local pos = anchor.Position
+	local rawVel = anchor.AssemblyLinearVelocity
+	local vel = rawVel
+	if prev then
+		local dt = now - prev.time
+		if dt > 0.002 and dt < 0.25 then
+			local derived = (pos - prev.pos) / dt
+			if derived.Magnitude < 250 then
+				vel = rawVel:Lerp(derived, 0.35)
+			end
+		end
+		vel = prev.vel:Lerp(vel, 0.45)
+	end
+	VelocityCache[player] = { pos = pos, vel = vel, time = now }
+	return vel
+end
+
+local function isVisibleFromCamera(cam: Camera, targetChar: Model, targetPos: Vector3): boolean
+	if not State.visibilityCheck then
+		return true
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.IgnoreWater = true
+	local ignore: { Instance } = { targetChar }
+	if LocalPlayer.Character then
+		table.insert(ignore, LocalPlayer.Character)
+	end
+	local shopFolder = Workspace:FindFirstChild("ShopIndicators")
+	if shopFolder then
+		table.insert(ignore, shopFolder)
+	end
+	params.FilterDescendantsInstances = ignore
+
+	local origin = cam.CFrame.Position
+	local dir = targetPos - origin
+	local result = Workspace:Raycast(origin, dir, params)
+	return result == nil
+end
+
+local function syncShopIndicators()
+	local shopFolder = Workspace:FindFirstChild("ShopIndicators")
+	local active: { [BasePart]: boolean } = {}
+
+	if State.showShopIndicators and shopFolder then
+		for _, desc in ipairs(shopFolder:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				active[desc] = true
+				local box = ShopAdornments[desc]
+				if not box then
+					box = Instance.new("BoxHandleAdornment")
+					box.Name = "VeloxShopBox"
+					box.Adornee = desc
+					box.AlwaysOnTop = true
+					box.ZIndex = 3
+					box.Parent = ScreenGui
+					ShopAdornments[desc] = box
+				end
+				box.Size = desc.Size + Vector3.new(0.6, 0.6, 0.6)
+				box.Color3 = THEME.cyan
+				box.Transparency = 0.72
+			end
+		end
+	end
+
+	for part, box in pairs(ShopAdornments) do
+		if not active[part] then
+			box:Destroy()
+			ShopAdornments[part] = nil
+		end
+	end
+end
+
+local function cleanupAllVisuals()
+	for part, box in pairs(PlayerBoxes) do
+		if box then box:Destroy() end
+		PlayerBoxes[part] = nil
+	end
+	for part, tag in pairs(PlayerTags) do
+		if tag then tag:Destroy() end
+		PlayerTags[part] = nil
+	end
+	for part, box in pairs(ShopAdornments) do
+		if box then box:Destroy() end
+		ShopAdornments[part] = nil
+	end
+end
+
+trackConn(Players.PlayerRemoving:Connect(function(plr: Player)
+	VelocityCache[plr] = nil
+end))
+
+local lockedPlayer: Player? = nil
+local smoothedAimDir: Vector3? = nil
+local filteredTargetPos: Vector3? = nil
+
+trackConn(RunService.RenderStepped:Connect(function(dt: number)
+	if destroyed then
+		return
+	end
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+
+	local now = os.clock()
+	local clampedDt = math.clamp(dt, 0.001, 0.05)
+	local color = getDebugColor()
+	fovStroke.Color = color
+	syncShopIndicators()
+
+	local activeRoots: { [BasePart]: boolean } = {}
+	local camCF = cam.CFrame
+	local camPos = camCF.Position
+	local viewport = cam.ViewportSize
+	local screenCenter = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+
+	local trackingActive = State.assistEnabled and (not State.holdToTrack or holdInputActive)
+
+	local bestPlayer: Player? = nil
+	local bestPoint: Vector3? = nil
+	local bestScreenDist = math.huge
+	local bestMetric = math.huge
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		local char, root, bone = isValidPlayerTarget(player)
+		if char and root then
+			activeRoots[root] = true
+			local dist = (root.Position - camPos).Magnitude
+			local anchor = bone or root
+			local vel = sampleVelocity(player, anchor, now)
+			local yBias = (State.targetBone == "Head") and State.headOffsetY or 0
+			local rawPredicted = anchor.Position + Vector3.new(0, yBias, 0) + vel * State.leadCompensation
+			local visible = isVisibleFromCamera(cam, char, rawPredicted)
+
+			if State.showBoundingBox then
+				local box = PlayerBoxes[root]
+				if not box then
+					box = Instance.new("BoxHandleAdornment")
+					box.Name = "VeloxPlayerBox"
+					box.Adornee = root
+					box.AlwaysOnTop = true
+					box.ZIndex = 5
+					box.Parent = ScreenGui
+					PlayerBoxes[root] = box
+				end
+				box.Size = Vector3.new(4, 5.5, 2.5)
+				box.Color3 = visible and color or THEME.muted
+				box.Transparency = 0.68
+			elseif PlayerBoxes[root] then
+				PlayerBoxes[root]:Destroy()
+				PlayerBoxes[root] = nil
+			end
+
+			if State.showDistance then
+				local tag = PlayerTags[root]
+				if not tag then
+					tag = Instance.new("BillboardGui")
+					tag.Name = "VeloxPlayerTag"
+					tag.Adornee = root
+					tag.AlwaysOnTop = true
+					tag.Size = UDim2.fromOffset(150, 30)
+					tag.StudsOffset = Vector3.new(0, 3.6, 0)
+					tag.Parent = ScreenGui
+
+					local lbl = Instance.new("TextLabel")
+					lbl.Name = "Label"
+					lbl.Size = UDim2.fromScale(1, 1)
+					lbl.BackgroundTransparency = 1
+					lbl.Font = Enum.Font.Code
+					lbl.TextSize = 12
+					lbl.Parent = tag
+					PlayerTags[root] = tag
+				end
+				local lbl = tag:FindFirstChild("Label") :: TextLabel?
+				if lbl then
+					lbl.TextColor3 = visible and color or THEME.muted
+					lbl.Text = string.format("%s [%.0fm]", player.DisplayName, dist)
+				end
+			elseif PlayerTags[root] then
+				PlayerTags[root]:Destroy()
+				PlayerTags[root] = nil
+			end
+
+			if trackingActive and bone and visible then
+				local proj, onScreen = cam:WorldToViewportPoint(rawPredicted)
+				if onScreen and proj.Z > 0 then
+					local screenDist = (Vector2.new(proj.X, proj.Y) - screenCenter).Magnitude
+					if screenDist <= State.fovRadius then
+						local metric = (State.targetMode == "NEAREST") and dist or screenDist
+						if player == lockedPlayer then
+							metric *= (1 - State.stickiness)
+						end
+						if metric < bestMetric then
+							bestMetric = metric
+							bestScreenDist = screenDist
+							bestPoint = rawPredicted
+							bestPlayer = player
+						end
+					end
+				end
+			end
+		end
+		end
+
+	for part, box in pairs(PlayerBoxes) do
+		if not activeRoots[part] then
+			box:Destroy()
+			PlayerBoxes[part] = nil
+		end
+	end
+	for part, tag in pairs(PlayerTags) do
+		if not activeRoots[part] then
+			tag:Destroy()
+			PlayerTags[part] = nil
+		end
+	end
+
+	if trackingActive and bestPoint and bestPlayer then
+		if lockedPlayer ~= bestPlayer then
+			lockedPlayer = bestPlayer
+			filteredTargetPos = bestPoint
+		else
+			local posAlpha = 1 - math.exp(-28.0 * clampedDt)
+			filteredTargetPos = (filteredTargetPos or bestPoint):Lerp(bestPoint, posAlpha)
+		end
+
+		local aimPos = filteredTargetPos or bestPoint
+		local projNow, onScreenNow = cam:WorldToViewportPoint(aimPos)
+		local currentScreenDist = onScreenNow and (Vector2.new(projNow.X, projNow.Y) - screenCenter).Magnitude or bestScreenDist
+
+		if currentScreenDist > State.deadzonePx then
+			local desiredDir = (aimPos - camPos).Unit
+			local currentDir = smoothedAimDir or camCF.LookVector
+			local dirAlpha = 1 - math.exp(-State.smoothing * clampedDt)
+			local nextDir = currentDir:Lerp(desiredDir, dirAlpha)
+			if nextDir.Magnitude > 1e-5 then
+				nextDir = nextDir.Unit
+			else
+				nextDir = desiredDir
+			end
+			smoothedAimDir = nextDir
+
+			local yaw = math.atan2(-nextDir.X, -nextDir.Z)
+			local pitch = math.asin(math.clamp(nextDir.Y, -1, 1))
+			cam.CFrame = CFrame.new(camPos) * CFrame.fromEulerAnglesYXZ(pitch, yaw, 0)
+		else
+			smoothedAimDir = camCF.LookVector
+		end
+	else
+		lockedPlayer = nil
+		smoothedAimDir = nil
+		filteredTargetPos = nil
+	end
+end))
+
+trackConn(MinBtn.MouseButton1Click:Connect(function()
+	State.minimized = true
+	MainFrame.Visible = false
+	RestorePill.Visible = true
+end))
+
+trackConn(RestorePill.MouseButton1Click:Connect(function()
+	State.minimized = false
+	RestorePill.Visible = false
+	MainFrame.Visible = true
+	MainFrame.Size = UDim2.new(0.84, 0, 0.72, 0)
+	TweenService:Create(MainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0.92, 0, 0.82, 0),
+	}):Play()
+end))
+
+trackConn(CloseBtn.MouseButton1Click:Connect(function()
+	if destroyed then
+		return
+	end
+	destroyed = true
+	State.open = false
+	cleanupAllVisuals()
+	table.clear(VelocityCache)
+	table.clear(activeHoldInputs)
+	holdInputActive = false
+	lockedPlayer = nil
+	smoothedAimDir = nil
+	filteredTargetPos = nil
+	for _, c in ipairs(Connections) do
+		c:Disconnect()
+	end
+	table.clear(Connections)
+	for _, inst in ipairs(OwnedInstances) do
+		if inst and inst.Parent then
+			inst:Destroy()
+		end
+		elseif inst then
+			inst:Destroy()
+		end
+	end
+	table.clear(OwnedInstances)
+end))
+
+selectTab("HOME")
+notify("Velox Owner Test Harness loaded.")
